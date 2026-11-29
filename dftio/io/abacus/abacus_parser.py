@@ -1,5 +1,5 @@
 from scipy.sparse import csr_matrix
-from scipy.linalg import block_diag
+from functools import lru_cache
 import re
 from tqdm import tqdm
 from collections import Counter
@@ -27,14 +27,31 @@ class AbacusParser(Parser):
             self,
             root,
             prefix,
+            precision="single",
             **kwargs
             ):
-        super(AbacusParser, self).__init__(root, prefix)
-        mode = self.get_mode(idx=0)
-        if mode in ['nscf', "scf"]:
-            self.raw_sys = [dpdata.System(read(os.path.join(self._get_output_dir(idx), "STRU.cif")), fmt="ase/structure") for idx in range(len(self.raw_datas))]
-        else:
-            self.raw_sys = [dpdata.LabeledSystem(self.raw_datas[idx], fmt='abacus/'+self.get_mode(idx)) for idx in range(len(self.raw_datas))]
+        super(AbacusParser, self).__init__(root, prefix, precision=precision)
+
+        def load_system(idx):
+            mode = self.get_mode(idx)
+            if mode in ['nscf', "scf"]:
+                return dpdata.System(
+                    read(os.path.join(self._get_output_dir(idx), "STRU.cif")),
+                    fmt="ase/structure",
+                )
+            elif mode.lower() == "get_s":
+                stru_path = os.path.join(self.raw_datas[idx], "STRU")
+                if not os.path.isfile(stru_path):
+                    raise FileNotFoundError(
+                        f"No ABACUS STRU file found for get_S calculation: {stru_path}"
+                    )
+                return dpdata.System(stru_path, fmt="abacus/stru")
+            else:
+                return dpdata.LabeledSystem(
+                    self.raw_datas[idx], fmt='abacus/' + mode
+                )
+
+        self.raw_sys = self._load_valid_inputs(load_system)
 
     def _get_output_dir(self, idx):
         """
@@ -85,6 +102,32 @@ class AbacusParser(Parser):
             out_dirs.sort(key=os.path.getmtime, reverse=True)
             return out_dirs[0]
 
+    def _get_input_file(self, idx, prefer_output_dir=False):
+        """
+        Resolve the ABACUS input file path.
+
+        Supports both legacy `INPUT` and newer `INPUT.info` names while
+        preserving the original lookup order for each caller.
+        """
+        candidate_dirs = []
+        if prefer_output_dir:
+            candidate_dirs.append(self._get_output_dir(idx))
+            candidate_dirs.append(self.raw_datas[idx])
+        else:
+            candidate_dirs.append(self.raw_datas[idx])
+            candidate_dirs.append(self._get_output_dir(idx))
+
+        for candidate_dir in candidate_dirs:
+            for filename in ("INPUT", "INPUT.info"):
+                input_path = os.path.join(candidate_dir, filename)
+                if os.path.exists(input_path):
+                    return input_path
+
+        raise FileNotFoundError(
+            f"No ABACUS input file found for {self.raw_datas[idx]}. "
+            f"Looked for INPUT and INPUT.info in {candidate_dirs}."
+        )
+
     # essential
     def get_structure(self, idx):
         sys = self.raw_sys[idx]
@@ -93,30 +136,94 @@ class AbacusParser(Parser):
             _keys.ATOMIC_NUMBERS_KEY: np.array([ase.atom.atomic_numbers[i] for i in sys.data["atom_names"]], dtype=np.int32)[sys.data["atom_types"]],
             _keys.PBC_KEY: np.array([True, True, True]) # abacus does not allow non-pbc structure
         }
-        structure[_keys.POSITIONS_KEY] = sys.data["coords"].astype(np.float32)
-        structure[_keys.CELL_KEY] = sys.data["cells"].astype(np.float32)
+        structure[_keys.POSITIONS_KEY] = sys.data["coords"].astype(self.real_dtype)
+        structure[_keys.CELL_KEY] = sys.data["cells"].astype(self.real_dtype)
 
         return structure
     
     def get_mode(self, idx):
-        with open(os.path.join(self._get_output_dir(idx), "INPUT"), 'r') as f:
+        with open(self._get_input_file(idx, prefer_output_dir=True), 'r') as f:
             line = find_target_line(f, "calculation")
             assert line is not None, 'Cannot find "MODE" in log file'
             mode = line.split()[1]
             f.close()
 
         return mode
+
+    def _parse_atom_label_line(self, line, logfile):
+        lower_line = line.lower()
+        assert "atom label =" in lower_line, 'Cannot find "atom label =" in log file'
+        atom_label = line.split()[-1]
+        atom_label = ''.join(re.findall(r'[A-Za-z]', atom_label))
+        assert atom_label in ase.data.atomic_numbers, f"Atom label {atom_label} should be in periodic table ({logfile})"
+        return atom_label
+
+    def _parse_coordinate_atom_label(self, token, logfile):
+        if "tau" in token.lower():
+            atom_label = ''.join(re.findall(r'[A-Za-z]', token[5:]))
+        else:
+            atom_label = ''.join(re.findall(r'[A-Za-z]', token))
+        assert atom_label in ase.data.atomic_numbers, f"Atom label {atom_label} should be in periodic table ({logfile})"
+        return atom_label
+
+    def _resolve_matrix_path(self, output_dir, *candidates):
+        for candidate in candidates:
+            matrix_path = os.path.join(output_dir, candidate)
+            if os.path.exists(matrix_path):
+                return matrix_path
+        raise FileNotFoundError(
+            f"No ABACUS matrix file found in {output_dir}. Tried: {candidates}"
+        )
+
+    def _resolve_output_file(self, output_dir, *candidates):
+        for candidate in candidates:
+            file_path = os.path.join(output_dir, candidate)
+            if os.path.exists(file_path):
+                return file_path
+        raise FileNotFoundError(
+            f"No ABACUS output file found in {output_dir}. Tried: {candidates}"
+        )
+
+    @staticmethod
+    def _is_matrix_block_header(line):
+        parts = line.split()
+        if len(parts) != 4:
+            return False
+        try:
+            [int(part) for part in parts]
+        except ValueError:
+            return False
+        return True
+
+    @staticmethod
+    def _read_numeric_block(file_obj, count):
+        tokens = []
+        while len(tokens) < count:
+            line = file_obj.readline()
+            if not line:
+                break
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            tokens.extend(stripped.split())
+        if len(tokens) != count:
+            raise ValueError(f"Expected {count} numeric entries, got {len(tokens)}")
+        return tokens
     
     # essential
     def get_eigenvalue(self, idx, band_index_min=0):
         mode = self.get_mode(idx)
         if mode in ["scf", "nscf"]:
             output_dir = self._get_output_dir(idx)
-            assert os.path.exists(os.path.join(output_dir, "BANDS_1.dat"))
-            eigs = np.loadtxt(os.path.join(output_dir, "BANDS_1.dat"))[np.newaxis, :, 2+band_index_min:]
-            assert os.path.exists(os.path.join(output_dir, "kpoints"))
+            eig_path = self._resolve_output_file(output_dir, "BANDS_1.dat", "band.txt")
+            if os.path.basename(eig_path) == "BANDS_1.dat":
+                eigs = np.loadtxt(eig_path)[np.newaxis, :, 2 + band_index_min:]
+            else:
+                eigs = np.loadtxt(eig_path)[np.newaxis, :, 1 + band_index_min:]
+
+            kpoint_path = self._resolve_output_file(output_dir, "kpoints", "KPT.info")
             kpts = []
-            with open(os.path.join(output_dir, "kpoints"), "r") as f:
+            with open(kpoint_path, "r") as f:
                 line = find_target_line(f, "nkstot now")
                 nkstot = line.strip().split()[-1]
                 line = find_target_line(f, "KPOINTS ")
@@ -138,7 +245,7 @@ class AbacusParser(Parser):
         else:
             raise NotImplementedError("mode {} is not supported.".format(mode))
             
-        return {_keys.ENERGY_EIGENVALUE_KEY: eigs.astype(np.float32), _keys.KPOINT_KEY: kpts.astype(np.float32)}
+        return {_keys.ENERGY_EIGENVALUE_KEY: eigs.astype(self.real_dtype), _keys.KPOINT_KEY: kpts.astype(self.real_dtype)}
     
     # essential
     def get_basis(self, idx):
@@ -156,10 +263,7 @@ class AbacusParser(Parser):
                     raise Exception(f"Cannot find ATOM {index_type} in {logfile}")
 
                 line = f.readline()
-                assert "atom label =" in line
-                atom_label = line.split()[-1]
-                atom_label = ''.join(re.findall(r'[A-Za-z]', atom_label))
-                assert atom_label in ase.data.atomic_numbers, "Atom label should be in periodic table"
+                atom_label = self._parse_atom_label_line(line, logfile)
 
                 current_orbital_types = []
                 while True:
@@ -183,6 +287,18 @@ class AbacusParser(Parser):
     # essential
     def get_blocks(self, idx, hamiltonian=True, overlap=False, density_matrix=False):
         mode = self.get_mode(idx)
+        is_get_s = mode.lower() == "get_s"
+        if is_get_s and (hamiltonian or density_matrix):
+            requested = []
+            if hamiltonian:
+                requested.append("Hamiltonian")
+            if density_matrix:
+                requested.append("density matrix")
+            raise ValueError(
+                "ABACUS get_S calculations only provide the overlap matrix; "
+                f"cannot extract {' and '.join(requested)}."
+            )
+
         logfile = "running_"+mode+".log"
         hamiltonian_dict, overlap_dict, density_matrix_dict = None, None, None
         sys = self.raw_sys[idx]
@@ -205,10 +321,7 @@ class AbacusParser(Parser):
                     raise Exception(f"Cannot find ATOM {index_type} in {logfile}")
 
                 line = f.readline()
-                assert "atom label =" in line
-                atom_label = line.split()[-1]
-                atom_label = ''.join(re.findall(r'[A-Za-z]', atom_label))
-                assert atom_label in ase.data.atomic_numbers, "Atom label should be in periodic table"
+                atom_label = self._parse_atom_label_line(line, logfile)
                 atom_type = ase.data.atomic_numbers[atom_label]
 
                 current_site_norbits = 0
@@ -234,9 +347,7 @@ class AbacusParser(Parser):
             for index_site in range(nsites):
                 line = f.readline()
                 tmp = line.split()
-                assert "tau" in tmp[0]
-                atom_label = ''.join(re.findall(r'[A-Za-z]', tmp[0][5:]))
-                assert atom_label in ase.data.atomic_numbers, "Atom label should be in periodic table"
+                atom_label = self._parse_coordinate_atom_label(tmp[0], logfile)
                 element[index_site] = ase.data.atomic_numbers[atom_label]
                 site_norbits[index_site] = site_norbits_dict[element[index_site]]
 
@@ -247,17 +358,18 @@ class AbacusParser(Parser):
                 if line is None:
                     line = find_target_line(f, "NSPIN")
                 assert line is not None, 'Cannot find "NSPIN" in log file'
-                if "NSPIN == 1" or "npin = 1" in line:
+                lower_line = line.lower()
+                if "nspin == 1" in lower_line or "nspin = 1" in lower_line:
                     spinful = False
-                elif "NSPIN == 4" or "nspin = 4" in line:
+                elif "nspin == 4" in lower_line or "nspin = 4" in lower_line:
                     spinful = True
                 else:
                     raise ValueError(f'{line} is not supported')
 
-        if mode in ["scf", "nscf"]:
+        if mode in ["scf", "nscf"] or is_get_s:
             if hamiltonian:
                 hamiltonian_dict, tmp = self.parse_matrix(
-                    matrix_path=os.path.join(output_dir, "data-HR-sparse_SPIN0.csr"), 
+                    matrix_path=self._resolve_matrix_path(output_dir, "data-HR-sparse_SPIN0.csr", "hrs1_nao.csr"), 
                     nsites=nsites,
                     site_norbits=site_norbits,
                     orbital_types_dict=orbital_types_dict,
@@ -269,8 +381,13 @@ class AbacusParser(Parser):
                 hamiltonian_dict = [hamiltonian_dict]
             
             if overlap:
+                overlap_candidates = (
+                    ("SR.csr", "data-SR-sparse_SPIN0.csr", "sr_nao.csr", "srs1_nao.csr")
+                    if is_get_s
+                    else ("data-SR-sparse_SPIN0.csr", "sr_nao.csr", "srs1_nao.csr")
+                )
                 overlap_dict, tmp = self.parse_matrix(
-                    matrix_path=os.path.join(output_dir, "data-SR-sparse_SPIN0.csr"), 
+                    matrix_path=self._resolve_matrix_path(output_dir, *overlap_candidates),
                     nsites=nsites,
                     site_norbits=site_norbits,
                     orbital_types_dict=orbital_types_dict,
@@ -290,7 +407,7 @@ class AbacusParser(Parser):
 
             if density_matrix:
                 density_matrix_dict, tmp = self.parse_matrix(
-                    matrix_path=os.path.join(output_dir, "data-DMR-sparse_SPIN0.csr"), 
+                    matrix_path=self._resolve_matrix_path(output_dir, "data-DMR-sparse_SPIN0.csr", "dmrs1_nao.csr"), 
                     nsites=nsites,
                     site_norbits=site_norbits,
                     orbital_types_dict=orbital_types_dict,
@@ -308,7 +425,7 @@ class AbacusParser(Parser):
                 for i in range(sys.get_nframes()):
                     if os.path.exists(os.path.join(output_dir, "matrix/")):
                         hamil, tmp = self.parse_matrix(
-                            matrix_path=os.path.join(output_dir, "matrix/"+str(i)+"_data-HR-sparse_SPIN0.csr"), 
+                            matrix_path=self._resolve_matrix_path(output_dir, "matrix/"+str(i)+"_data-HR-sparse_SPIN0.csr"), 
                             nsites=nsites,
                             site_norbits=site_norbits,
                             orbital_types_dict=orbital_types_dict,
@@ -318,7 +435,7 @@ class AbacusParser(Parser):
                             )
                     else:
                         hamil, tmp = self.parse_matrix(
-                            matrix_path=os.path.join(output_dir, "data-HR-sparse_SPIN0.csr"), 
+                            matrix_path=self._resolve_matrix_path(output_dir, "data-HR-sparse_SPIN0.csr", "hrs1_nao.csr"), 
                             nsites=nsites,
                             site_norbits=site_norbits,
                             orbital_types_dict=orbital_types_dict,
@@ -335,7 +452,7 @@ class AbacusParser(Parser):
                 for i in range(sys.get_nframes()):
                     if os.path.exists(os.path.join(output_dir, "matrix/")):
                         ovp, tmp = self.parse_matrix(
-                            matrix_path=os.path.join(output_dir, "matrix/"+str(i)+"_data-SR-sparse_SPIN0.csr"), 
+                            matrix_path=self._resolve_matrix_path(output_dir, "matrix/"+str(i)+"_data-SR-sparse_SPIN0.csr"), 
                             nsites=nsites,
                             site_norbits=site_norbits,
                             orbital_types_dict=orbital_types_dict,
@@ -345,7 +462,7 @@ class AbacusParser(Parser):
                             )
                     else:
                         ovp, tmp = self.parse_matrix(
-                            matrix_path=os.path.join(output_dir, "data-SR-sparse_SPIN0.csr"), 
+                            matrix_path=self._resolve_matrix_path(output_dir, "data-SR-sparse_SPIN0.csr", "sr_nao.csr", "srs1_nao.csr"),
                             nsites=nsites,
                             site_norbits=site_norbits,
                             orbital_types_dict=orbital_types_dict,
@@ -369,7 +486,7 @@ class AbacusParser(Parser):
                 for i in range(sys.get_nframes()):
                     if os.path.exists(os.path.join(output_dir, "matrix/")):
                         dm, tmp = self.parse_matrix(
-                            matrix_path=os.path.join(output_dir, "matrix/"+str(i)+"_data-DMR-sparse_SPIN0.csr"), 
+                            matrix_path=self._resolve_matrix_path(output_dir, "matrix/"+str(i)+"_data-DMR-sparse_SPIN0.csr"), 
                             nsites=nsites,
                             site_norbits=site_norbits,
                             orbital_types_dict=orbital_types_dict,
@@ -379,7 +496,7 @@ class AbacusParser(Parser):
                             )
                     else:
                         dm, tmp = self.parse_matrix(
-                            matrix_path=os.path.join(output_dir, "data-DMR-sparse_SPIN0.csr"), 
+                            matrix_path=self._resolve_matrix_path(output_dir, "data-DMR-sparse_SPIN0.csr", "dmrs1_nao.csr"), 
                             nsites=nsites,
                             site_norbits=site_norbits,
                             orbital_types_dict=orbital_types_dict,
@@ -396,59 +513,120 @@ class AbacusParser(Parser):
         
         return hamiltonian_dict, overlap_dict, density_matrix_dict
 
+    @staticmethod
+    def _is_ionic_step_header(line):
+        return re.match(r"\s*-*\s*Ionic[_ ]+Step\b", line, re.I) is not None
+
+    def _seek_matrix_record(self, stream, step, default_norbits):
+        """Select an ionic record; descriptive records use zero-based file order."""
+        if step < 0:
+            raise ValueError("Matrix step must be nonnegative")
+        line = stream.readline()
+        while line and not line.strip():
+            line = stream.readline()
+        if "Matrix Dimension of" in line:
+            if step != 0:
+                raise ValueError(f"Matrix step {step} not found in single-record file")
+            dimension = int(line.split()[-1])
+            count_line = stream.readline()
+            if "Matrix number of" not in count_line:
+                raise ValueError("Missing ABACUS matrix record count")
+            if int(count_line.split()[-1]) == 0:
+                return dimension, ""
+            first = stream.readline()
+            if not first:
+                raise ValueError("No ABACUS matrix record found")
+            return dimension, first
+        if re.match(r"\s*STEP\b", line):
+            while line:
+                match = re.match(r"\s*STEP\s*:?\s*(\d+)", line)
+                if match and int(match.group(1)) == step:
+                    return self._seek_matrix_record(stream, 0, default_norbits)
+                line = stream.readline()
+            raise ValueError(f"Matrix step {step} not found")
+
+        dimension, record = default_norbits, -1
+        selected = step == 0
+        while line:
+            if self._is_ionic_step_header(line):
+                record += 1
+                selected = record == step
+            if selected:
+                if "# number of localized basis" in line:
+                    dimension = int(line.split()[0])
+                if self._is_matrix_block_header(line):
+                    return dimension, line
+            line = stream.readline()
+        raise ValueError(f"No ABACUS matrix record found for step {step}")
+
     def parse_matrix(self, matrix_path, nsites, site_norbits, orbital_types_dict, element, factor, spinful=False, step=0):
         site_norbits_cumsum = np.cumsum(site_norbits)
         norbits = int(np.sum(site_norbits))
         matrix_dict = dict()
         with open(matrix_path, 'r') as f:
-            line = f.readline() # read "Matrix Dimension of ..."
-            if not "Matrix Dimension of" in line:
-                """In this case, the starting of the file is STEP 0"""
-                # find the correct step
-                step_found = False
-                while line and not step_found:
-                    if "STEP" in line:
-                        stp = int(line.split()[-1])
-                        if stp != step:
-                            line = f.readline()
-                        else:
-                            step_found = True
-                    else:
-                        line = f.readline()
-                line = f.readline() # ABACUS >= 3.0
-                assert "Matrix Dimension of" in line
-            else:
-                assert step == 0
-            f.readline() # read "Matrix number of ..."
-            norbits = int(line.split()[-1])
-            for line in f:
-                line1 = line.split()
-                if len(line1) == 0 or len(line1) == 2:
+            norbits, line = self._seek_matrix_record(f, step, norbits)
+            record_found = not bool(line)  # An explicit zero-record header is valid.
+            while line:
+                if self._is_ionic_step_header(line) or re.match(r"\s*STEP\b", line) or "Matrix Dimension of" in line:
                     break
+                if not line.strip() or line.lstrip().startswith("#"):
+                    line = f.readline()
+                    continue
+                if not self._is_matrix_block_header(line):
+                    raise ValueError(f"Invalid ABACUS CSR matrix block header: {line.strip()}")
+                record_found = True
+                line1 = line.split()
                 num_element = int(line1[3])
                 if num_element != 0:
                     R_cur = np.array(line1[:3]).astype(int)
-                    line2 = f.readline().split()
-                    line3 = f.readline().split()
-                    line4 = f.readline().split()
+                    line2 = self._read_numeric_block(f, num_element)
+                    line3 = self._read_numeric_block(f, num_element)
+                    line4 = self._read_numeric_block(f, norbits + 1)
                     if not spinful:
-                        hamiltonian_cur = csr_matrix((np.array(line2).astype(np.float32), np.array(line3).astype(int),
-                                                        np.array(line4).astype(np.int32)), shape=(norbits, norbits), dtype=np.float32).toarray()
+                        matrix_csr = csr_matrix((np.array(line2).astype(self.real_dtype), np.array(line3).astype(int),
+                                                  np.array(line4).astype(np.int32)), shape=(norbits, norbits), dtype=self.real_dtype)
                     else:
                         line2 = np.char.replace(line2, '(', '')
                         line2 = np.char.replace(line2, ')', 'j')
                         line2 = np.char.replace(line2, ',', '+')
                         line2 = np.char.replace(line2, '+-', '-')
-                        hamiltonian_cur = csr_matrix((np.array(line2).astype(np.complex64), np.array(line3).astype(int),
-                                                    np.array(line4).astype(np.int32)), shape=(norbits, norbits), dtype=np.complex64).toarray()
+                        matrix_csr = csr_matrix((np.array(line2).astype(self.complex_dtype), np.array(line3).astype(int),
+                                                 np.array(line4).astype(np.int32)), shape=(norbits, norbits), dtype=self.complex_dtype)
+
+                    spin_multiplier = 1 + int(spinful)
+                    site_orbital_ends = site_norbits_cumsum * spin_multiplier
+                    site_orbital_starts = site_orbital_ends - site_norbits * spin_multiplier
+                    expected_norbits = int(site_orbital_ends[-1])
+                    if expected_norbits != norbits:
+                        raise ValueError(
+                            f"Matrix dimension {norbits} does not match the {expected_norbits} "
+                            "orbitals described by the structure"
+                        )
+
+                    # Map the columns present in each site's CSR rows back to target
+                    # sites. This avoids materializing the full matrix and checking
+                    # every possible atom pair for overwhelmingly sparse systems.
+                    orbital_to_site = np.repeat(
+                        np.arange(nsites, dtype=np.int32),
+                        site_norbits * spin_multiplier,
+                    )
                     for index_site_i in range(nsites):
-                        for index_site_j in range(nsites):
+                        row_start = int(site_orbital_starts[index_site_i])
+                        row_end = int(site_orbital_ends[index_site_i])
+                        data_start = matrix_csr.indptr[row_start]
+                        data_end = matrix_csr.indptr[row_end]
+                        if data_start == data_end:
+                            continue
+
+                        target_sites = np.unique(
+                            orbital_to_site[matrix_csr.indices[data_start:data_end]]
+                        )
+                        for index_site_j in target_sites:
+                            index_site_j = int(index_site_j)
                             key_str = f"{index_site_i}_{index_site_j}_{R_cur[0]}_{R_cur[1]}_{R_cur[2]}"
-                            mat = hamiltonian_cur[(site_norbits_cumsum[index_site_i]
-                                                    - site_norbits[index_site_i]) * (1 + spinful):
-                                                    site_norbits_cumsum[index_site_i] * (1 + spinful),
-                                    (site_norbits_cumsum[index_site_j] - site_norbits[index_site_j]) * (1 + spinful):
-                                    site_norbits_cumsum[index_site_j] * (1 + spinful)]
+                            col_start = int(site_orbital_starts[index_site_j])
+                            col_end = int(site_orbital_ends[index_site_j])
+                            mat = matrix_csr[row_start:row_end, col_start:col_end].toarray()
                             if abs(mat).max() < 1e-10:
                                 continue
                             if not spinful:
@@ -461,16 +639,34 @@ class AbacusParser(Parser):
                                 mat = self.transform(mat, orbital_types_dict[element[index_site_i]] * 2,
                                                         orbital_types_dict[element[index_site_j]] * 2)
                             matrix_dict[key_str] = mat * factor
+                line = f.readline()
+            if not record_found:
+                raise ValueError("No ABACUS matrix record found")
         return matrix_dict, norbits
     
-    def transform(self, mat, l_lefts, l_rights):
+    @staticmethod
+    @lru_cache(maxsize=None)
+    def _basis_permutation(l_values):
+        permutation = []
+        signs = []
+        offset = 0
+        for l_value in l_values:
+            transform = ABACUS2DFTIO[l_value]
+            source_columns = np.argmax(np.abs(transform), axis=1)
+            permutation.extend(offset + source_columns)
+            signs.extend(transform[np.arange(transform.shape[0]), source_columns])
+            offset += transform.shape[1]
+        return np.asarray(permutation, dtype=np.intp), np.asarray(signs)
 
+    def transform(self, mat, l_lefts, l_rights):
         if max(*l_lefts, *l_rights) > 5:
             raise NotImplementedError("Only support l = s, p, d, f, g, h.")
-        block_lefts = block_diag(*[ABACUS2DFTIO[l_left] for l_left in l_lefts])
-        block_rights = block_diag(*[ABACUS2DFTIO[l_right] for l_right in l_rights])
-
-        return block_lefts @ mat @ block_rights.T
+        left_permutation, left_signs = self._basis_permutation(tuple(l_lefts))
+        right_permutation, right_signs = self._basis_permutation(tuple(l_rights))
+        transformed = mat[np.ix_(left_permutation, right_permutation)]
+        transformed *= left_signs[:, np.newaxis]
+        transformed *= right_signs[np.newaxis, :]
+        return transformed
 
     @staticmethod
     def _extract_energy_from_log(loglines, mode, dump_freq=1):
@@ -610,13 +806,12 @@ class AbacusParser(Parser):
         # Get dump frequency for MD mode
         dump_freq = 1
         if mode == "md":
-            input_path = os.path.join(self.raw_datas[idx], "INPUT")
-            if os.path.exists(input_path):
-                with open(input_path, 'r') as f:
-                    for line in f:
-                        if len(line) > 0 and "md_dumpfreq" in line and "md_dumpfreq" == line.split()[0]:
-                            dump_freq = int(line.split()[1])
-                            break
+            input_path = self._get_input_file(idx)
+            with open(input_path, 'r') as f:
+                for line in f:
+                    if len(line) > 0 and "md_dumpfreq" in line and "md_dumpfreq" == line.split()[0]:
+                        dump_freq = int(line.split()[1])
+                        break
 
         # Extract energy
         result = self._extract_energy_from_log(loglines, mode, dump_freq)

@@ -1,5 +1,6 @@
 import argparse
 import logging
+import os
 from pathlib import Path
 from typing import Dict, List, Optional
 from dftio import __version__
@@ -8,6 +9,8 @@ from tqdm import tqdm
 from multiprocessing.pool import Pool
 from dftio.logger import set_log_handles
 from dftio.plot.plot_eigs import BandPlot
+
+log = logging.getLogger(__name__)
 
 def get_ll(log_level: str) -> int:
     """Convert string to python logging level.
@@ -77,7 +80,14 @@ def main_parser() -> argparse.ArgumentParser:
         "--mode",
         type=str,
         default="abacus",
-        help="The name of the DFT software, currently support abacus/rescu/siesta/gaussian/pyatb",
+        help="The name of the DFT software, currently support abacus/rescu/siesta/gaussian/pyatb/openmx",
+    )
+
+    parser_parse.add_argument(
+        "--precision",
+        choices=["single", "double"],
+        default="single",
+        help="Numeric reading precision; single preserves the original parser defaults.",
     )
 
     parser_parse.add_argument(
@@ -110,6 +120,17 @@ def main_parser() -> argparse.ArgumentParser:
         type=str,
         default="./",
         help="The output root directory.",
+    )
+
+    parser_parse.add_argument(
+        "-op",
+        "--output-prefix",
+        type=str,
+        default=None,
+        help=(
+            "The prefix for generated dataset names. By default, dat/ase uses "
+            "the chemical formula and lmdb uses 'data'."
+        ),
     )
 
     parser_parse.add_argument(
@@ -222,16 +243,33 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
     return parsed_args
 
 class wapper:
-    def __init__(self, args):
+    def __init__(self, args, parser=None):
         self.args = args
-        self.parser = ParserRegister(
-            **self.args
-        )
+        self.parser = parser if parser is not None else ParserRegister(**self.args)
         
     def __call__(self, idx):
-        # print(idx)
-        self.parser.write(idx=idx, **self.args)
-        return True
+        folder = os.path.basename(os.path.normpath(self.parser[idx]))
+        try:
+            self.parser.write(idx=idx, **self.args)
+        except Exception:
+            log.exception("Failed to export input: %s", folder)
+            return False, folder
+        return True, folder
+
+
+def report_parse_results(parser, results):
+    failed = list(parser.failed_inputs)
+    failed.extend(folder for success, folder in results if not success)
+    succeeded = sum(success for success, _ in results)
+    for folder in failed:
+        log.error("Failed input: %s", folder)
+    log.info(
+        "Parsing summary: total=%d, succeeded=%d, failed=%d",
+        succeeded + len(failed),
+        succeeded,
+        len(failed),
+    )
+    return 1 if failed else 0
 
 def main():
     args = parse_args()
@@ -245,13 +283,15 @@ def main():
         parser = ParserRegister(
                         **dict_args
                     )
+        worker = wapper(dict_args, parser=parser)
         
         if args.num_workers > 1:
             with Pool(args.num_workers) as p:
-                list(tqdm(p.imap(wapper(dict_args), range(len(parser))), total=len(parser), desc="Parsing the DFT files: "))
+                results = list(tqdm(p.imap(worker, range(len(parser))), total=len(parser), desc="Parsing the DFT files: "))
         else:
-            for i in tqdm(range(len(parser)), desc="Parsing the DFT files: "):
-                parser.write(idx=i, **dict_args)
+            results = [worker(i) for i in tqdm(range(len(parser)), desc="Parsing the DFT files: ")]
+        if report_parse_results(parser, results):
+            raise SystemExit(1)
         
     if args.command == "band":
         bandplot = BandPlot(
