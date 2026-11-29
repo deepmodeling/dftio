@@ -1,5 +1,5 @@
 from scipy.sparse import csr_matrix
-from scipy.linalg import block_diag
+from functools import lru_cache
 import re
 from tqdm import tqdm
 from collections import Counter
@@ -563,23 +563,50 @@ class AbacusParser(Parser):
                     line3 = self._read_numeric_block(f, num_element)
                     line4 = self._read_numeric_block(f, norbits + 1)
                     if not spinful:
-                        hamiltonian_cur = csr_matrix((np.array(line2).astype(self.real_dtype), np.array(line3).astype(int),
-                                                        np.array(line4).astype(np.int32)), shape=(norbits, norbits), dtype=self.real_dtype).toarray()
+                        matrix_csr = csr_matrix((np.array(line2).astype(self.real_dtype), np.array(line3).astype(int),
+                                                  np.array(line4).astype(np.int32)), shape=(norbits, norbits), dtype=self.real_dtype)
                     else:
                         line2 = np.char.replace(line2, '(', '')
                         line2 = np.char.replace(line2, ')', 'j')
                         line2 = np.char.replace(line2, ',', '+')
                         line2 = np.char.replace(line2, '+-', '-')
-                        hamiltonian_cur = csr_matrix((np.array(line2).astype(self.complex_dtype), np.array(line3).astype(int),
-                                                    np.array(line4).astype(np.int32)), shape=(norbits, norbits), dtype=self.complex_dtype).toarray()
+                        matrix_csr = csr_matrix((np.array(line2).astype(self.complex_dtype), np.array(line3).astype(int),
+                                                 np.array(line4).astype(np.int32)), shape=(norbits, norbits), dtype=self.complex_dtype)
+
+                    spin_multiplier = 1 + int(spinful)
+                    site_orbital_ends = site_norbits_cumsum * spin_multiplier
+                    site_orbital_starts = site_orbital_ends - site_norbits * spin_multiplier
+                    expected_norbits = int(site_orbital_ends[-1])
+                    if expected_norbits != norbits:
+                        raise ValueError(
+                            f"Matrix dimension {norbits} does not match the {expected_norbits} "
+                            "orbitals described by the structure"
+                        )
+
+                    # Map the columns present in each site's CSR rows back to target
+                    # sites. This avoids materializing the full matrix and checking
+                    # every possible atom pair for overwhelmingly sparse systems.
+                    orbital_to_site = np.repeat(
+                        np.arange(nsites, dtype=np.int32),
+                        site_norbits * spin_multiplier,
+                    )
                     for index_site_i in range(nsites):
-                        for index_site_j in range(nsites):
+                        row_start = int(site_orbital_starts[index_site_i])
+                        row_end = int(site_orbital_ends[index_site_i])
+                        data_start = matrix_csr.indptr[row_start]
+                        data_end = matrix_csr.indptr[row_end]
+                        if data_start == data_end:
+                            continue
+
+                        target_sites = np.unique(
+                            orbital_to_site[matrix_csr.indices[data_start:data_end]]
+                        )
+                        for index_site_j in target_sites:
+                            index_site_j = int(index_site_j)
                             key_str = f"{index_site_i}_{index_site_j}_{R_cur[0]}_{R_cur[1]}_{R_cur[2]}"
-                            mat = hamiltonian_cur[(site_norbits_cumsum[index_site_i]
-                                                    - site_norbits[index_site_i]) * (1 + spinful):
-                                                    site_norbits_cumsum[index_site_i] * (1 + spinful),
-                                    (site_norbits_cumsum[index_site_j] - site_norbits[index_site_j]) * (1 + spinful):
-                                    site_norbits_cumsum[index_site_j] * (1 + spinful)]
+                            col_start = int(site_orbital_starts[index_site_j])
+                            col_end = int(site_orbital_ends[index_site_j])
+                            mat = matrix_csr[row_start:row_end, col_start:col_end].toarray()
                             if abs(mat).max() < 1e-10:
                                 continue
                             if not spinful:
@@ -595,14 +622,29 @@ class AbacusParser(Parser):
                 line = f.readline()
         return matrix_dict, norbits
     
-    def transform(self, mat, l_lefts, l_rights):
+    @staticmethod
+    @lru_cache(maxsize=None)
+    def _basis_permutation(l_values):
+        permutation = []
+        signs = []
+        offset = 0
+        for l_value in l_values:
+            transform = ABACUS2DFTIO[l_value]
+            source_columns = np.argmax(np.abs(transform), axis=1)
+            permutation.extend(offset + source_columns)
+            signs.extend(transform[np.arange(transform.shape[0]), source_columns])
+            offset += transform.shape[1]
+        return np.asarray(permutation, dtype=np.intp), np.asarray(signs)
 
+    def transform(self, mat, l_lefts, l_rights):
         if max(*l_lefts, *l_rights) > 5:
             raise NotImplementedError("Only support l = s, p, d, f, g, h.")
-        block_lefts = block_diag(*[ABACUS2DFTIO[l_left] for l_left in l_lefts])
-        block_rights = block_diag(*[ABACUS2DFTIO[l_right] for l_right in l_rights])
-
-        return block_lefts @ mat @ block_rights.T
+        left_permutation, left_signs = self._basis_permutation(tuple(l_lefts))
+        right_permutation, right_signs = self._basis_permutation(tuple(l_rights))
+        transformed = mat[np.ix_(left_permutation, right_permutation)]
+        transformed *= left_signs[:, np.newaxis]
+        transformed *= right_signs[np.newaxis, :]
+        return transformed
 
     @staticmethod
     def _extract_energy_from_log(loglines, mode, dump_freq=1):

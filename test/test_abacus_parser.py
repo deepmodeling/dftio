@@ -3,6 +3,9 @@ import h5py
 import numpy as np
 import pytest
 import shutil
+from scipy.linalg import block_diag
+from scipy.sparse import csr_matrix
+from dftio.constants import ABACUS2DFTIO
 from dftio.io.abacus.abacus_parser import AbacusParser
 from dftio.data import _keys
 
@@ -116,6 +119,71 @@ def test_get_blocks(abacus_parser):
     assert isinstance(ovp, list)
     assert len(ovp) > 0
     assert isinstance(ovp[0], dict)
+
+
+def test_parse_matrix_only_densifies_nonzero_atom_blocks(
+    abacus_parser, tmp_path, monkeypatch
+):
+    source = np.zeros((5, 5), dtype=np.float64)
+    source[0:2, 0:2] = [[1.0, 2.0], [3.0, 4.0]]
+    source[0:2, 3:5] = [[5.0, 0.0], [0.0, 6.0]]
+    source[2, 2] = 1e-12  # Stored in CSR, but below the parser's block cutoff.
+    source[3:5, 2:3] = [[7.0], [8.0]]
+    sparse = csr_matrix(source)
+    matrix_path = tmp_path / "matrix.csr"
+    matrix_path.write_text(
+        "Matrix Dimension of S(R): 5\n"
+        "Matrix number of S(R): 1\n"
+        f"0 0 0 {sparse.nnz}\n"
+        + " ".join(map(str, sparse.data)) + "\n"
+        + " ".join(map(str, sparse.indices)) + "\n"
+        + " ".join(map(str, sparse.indptr)) + "\n"
+    )
+
+    converted_shapes = []
+    original_toarray = csr_matrix.toarray
+
+    def tracked_toarray(matrix, *args, **kwargs):
+        converted_shapes.append(matrix.shape)
+        return original_toarray(matrix, *args, **kwargs)
+
+    monkeypatch.setattr(csr_matrix, "toarray", tracked_toarray)
+    blocks, norbits = abacus_parser.parse_matrix(
+        str(matrix_path),
+        nsites=3,
+        site_norbits=np.array([2, 1, 2]),
+        orbital_types_dict={1: [0, 0], 2: [0], 3: [0, 0]},
+        element=np.array([1, 2, 3]),
+        factor=2.0,
+    )
+
+    assert norbits == 5
+    assert set(blocks) == {"0_0_0_0_0", "0_2_0_0_0", "2_1_0_0_0"}
+    np.testing.assert_array_equal(blocks["0_0_0_0_0"], source[0:2, 0:2] * 2.0)
+    np.testing.assert_array_equal(blocks["0_2_0_0_0"], source[0:2, 3:5] * 2.0)
+    np.testing.assert_array_equal(blocks["2_1_0_0_0"], source[3:5, 2:3] * 2.0)
+    assert converted_shapes
+    assert (5, 5) not in converted_shapes
+    assert all(rows <= 2 and cols <= 2 for rows, cols in converted_shapes)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.complex64])
+def test_abacus_basis_transform_matches_dense_multiplication(abacus_parser, dtype):
+    l_lefts = [0, 1, 2]
+    l_rights = [2, 0, 1]
+    left = block_diag(*(ABACUS2DFTIO[l_value] for l_value in l_lefts))
+    right = block_diag(*(ABACUS2DFTIO[l_value] for l_value in l_rights))
+    source = np.arange(left.shape[0] * right.shape[0], dtype=np.float32).reshape(
+        left.shape[0], right.shape[0]
+    ).astype(dtype)
+    if np.issubdtype(dtype, np.complexfloating):
+        source += source * 0.5j
+
+    expected = left @ source @ right.T
+    actual = abacus_parser.transform(source, l_lefts, l_rights)
+
+    assert actual.dtype == source.dtype
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_abacus_gets_structure_and_basis(abacus_gets_parser):
