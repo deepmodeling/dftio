@@ -60,6 +60,11 @@ class BandPlot(object):
         self.kpoints = np.load(os.path.join(self.path, "kpoints.npy"))
         self.eigs = np.load(os.path.join(self.path, "eigenvalues.npy"))
 
+        if self.eigs.ndim == 4:
+            assert self.eigs.shape[0] == 1, "only 1 band structure is supported!"
+            # Put both spin channels into the plotted band columns.
+            spins = self.eigs[0]
+            self.eigs = spins.transpose(1, 0, 2).reshape(spins.shape[1], -1)
         if len(self.eigs.shape)==3 :
             assert self.eigs.shape[0]== 1, "only 1 band structure is supported!"
             self.eigs = self.eigs[0]
@@ -75,6 +80,7 @@ class BandPlot(object):
             bmax = nbands
         else:
             bmax = min(bmax, nbands)
+        bmin, bmax, _ = slice(bmin, bmax).indices(nbands)
         assert bmax>bmin, "max should be larger than min!"
 
         kpoint_indices = np.arange(self.kpoints.shape[0], dtype=np.int64)

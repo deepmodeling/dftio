@@ -1,4 +1,6 @@
 import logging
+import subprocess
+import sys
 from multiprocessing.pool import Pool
 
 from dftio.__main__ import report_parse_results, wapper
@@ -49,7 +51,7 @@ def test_eager_loading_excludes_failed_inputs():
     assert parser.failed_inputs == ["bad.0"]
 
 
-def test_write_errors_are_skipped_and_reported_without_reason(caplog):
+def test_write_errors_are_skipped_and_reported_with_traceback(caplog):
     parser = _WriteParser()
     worker = wapper({}, parser=parser)
     results = [worker(0), worker(1)]
@@ -60,8 +62,26 @@ def test_write_errors_are_skipped_and_reported_without_reason(caplog):
     assert results == [(True, "good.0"), (False, "bad_write.0")]
     assert "Failed input: bad_load.0" in caplog.text
     assert "Failed input: bad_write.0" in caplog.text
-    assert "RuntimeError" not in caplog.text
+    assert "RuntimeError" in caplog.text
     assert "Parsing summary: total=3, succeeded=1, failed=2" in caplog.text
+
+
+def test_parse_summary_returns_failure_status():
+    assert report_parse_results(_WriteParser(), [(True, "good")]) == 1
+    parser = _WriteParser()
+    parser.failed_inputs = []
+    assert report_parse_results(parser, [(True, "good")]) == 0
+
+
+def test_cli_reports_load_failure_with_nonzero_exit(tmp_path):
+    (tmp_path / "broken").mkdir()
+    result = subprocess.run([
+        sys.executable, "-m", "dftio", "parse", "--mode", "openmx",
+        "--root", str(tmp_path), "--prefix", "broken", "--outroot", str(tmp_path / "output"),
+    ], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 1
+    assert "FileNotFoundError" in result.stderr
+    assert "Parsing summary: total=1, succeeded=0, failed=1" in result.stderr
 
 
 def test_write_errors_are_skipped_with_multiple_workers():

@@ -382,9 +382,9 @@ class AbacusParser(Parser):
             
             if overlap:
                 overlap_candidates = (
-                    ("SR.csr", "data-SR-sparse_SPIN0.csr", "srs1_nao.csr")
+                    ("SR.csr", "data-SR-sparse_SPIN0.csr", "sr_nao.csr", "srs1_nao.csr")
                     if is_get_s
-                    else ("data-SR-sparse_SPIN0.csr", "srs1_nao.csr")
+                    else ("data-SR-sparse_SPIN0.csr", "sr_nao.csr", "srs1_nao.csr")
                 )
                 overlap_dict, tmp = self.parse_matrix(
                     matrix_path=self._resolve_matrix_path(output_dir, *overlap_candidates),
@@ -462,7 +462,7 @@ class AbacusParser(Parser):
                             )
                     else:
                         ovp, tmp = self.parse_matrix(
-                            matrix_path=self._resolve_matrix_path(output_dir, "data-SR-sparse_SPIN0.csr", "srs1_nao.csr"), 
+                            matrix_path=self._resolve_matrix_path(output_dir, "data-SR-sparse_SPIN0.csr", "sr_nao.csr", "srs1_nao.csr"),
                             nsites=nsites,
                             site_norbits=site_norbits,
                             orbital_types_dict=orbital_types_dict,
@@ -513,49 +513,69 @@ class AbacusParser(Parser):
         
         return hamiltonian_dict, overlap_dict, density_matrix_dict
 
+    @staticmethod
+    def _is_ionic_step_header(line):
+        return re.match(r"\s*-*\s*Ionic[_ ]+Step\b", line, re.I) is not None
+
+    def _seek_matrix_record(self, stream, step, default_norbits):
+        """Select an ionic record; descriptive records use zero-based file order."""
+        if step < 0:
+            raise ValueError("Matrix step must be nonnegative")
+        line = stream.readline()
+        while line and not line.strip():
+            line = stream.readline()
+        if "Matrix Dimension of" in line:
+            if step != 0:
+                raise ValueError(f"Matrix step {step} not found in single-record file")
+            dimension = int(line.split()[-1])
+            count_line = stream.readline()
+            if "Matrix number of" not in count_line:
+                raise ValueError("Missing ABACUS matrix record count")
+            if int(count_line.split()[-1]) == 0:
+                return dimension, ""
+            first = stream.readline()
+            if not first:
+                raise ValueError("No ABACUS matrix record found")
+            return dimension, first
+        if re.match(r"\s*STEP\b", line):
+            while line:
+                match = re.match(r"\s*STEP\s*:?\s*(\d+)", line)
+                if match and int(match.group(1)) == step:
+                    return self._seek_matrix_record(stream, 0, default_norbits)
+                line = stream.readline()
+            raise ValueError(f"Matrix step {step} not found")
+
+        dimension, record = default_norbits, -1
+        selected = step == 0
+        while line:
+            if self._is_ionic_step_header(line):
+                record += 1
+                selected = record == step
+            if selected:
+                if "# number of localized basis" in line:
+                    dimension = int(line.split()[0])
+                if self._is_matrix_block_header(line):
+                    return dimension, line
+            line = stream.readline()
+        raise ValueError(f"No ABACUS matrix record found for step {step}")
+
     def parse_matrix(self, matrix_path, nsites, site_norbits, orbital_types_dict, element, factor, spinful=False, step=0):
         site_norbits_cumsum = np.cumsum(site_norbits)
         norbits = int(np.sum(site_norbits))
         matrix_dict = dict()
         with open(matrix_path, 'r') as f:
-            line = f.readline()
-            first_matrix_line = None
-
-            if "Matrix Dimension of" in line:
-                assert step == 0
-                f.readline() # read "Matrix number of ..."
-                norbits = int(line.split()[-1])
-            elif "STEP" in line:
-                # ABACUS >= 3.0 sparse matrix format
-                step_found = False
-                while line and not step_found:
-                    if "STEP" in line:
-                        stp = int(line.split()[-1])
-                        if stp == step:
-                            step_found = True
-                        else:
-                            line = f.readline()
-                    else:
-                        line = f.readline()
-                line = f.readline()
-                assert "Matrix Dimension of" in line
-                f.readline() # read "Matrix number of ..."
-                norbits = int(line.split()[-1])
-            else:
-                # Newer density-matrix files contain a descriptive header before CSR data.
-                while line:
-                    if "# number of localized basis" in line:
-                        norbits = int(line.split()[0])
-                    if self._is_matrix_block_header(line):
-                        first_matrix_line = line
-                        break
-                    line = f.readline()
-
-            line = first_matrix_line if first_matrix_line else f.readline()
+            norbits, line = self._seek_matrix_record(f, step, norbits)
+            record_found = not bool(line)  # An explicit zero-record header is valid.
             while line:
-                line1 = line.split()
-                if len(line1) == 0 or len(line1) == 2:
+                if self._is_ionic_step_header(line) or re.match(r"\s*STEP\b", line) or "Matrix Dimension of" in line:
                     break
+                if not line.strip() or line.lstrip().startswith("#"):
+                    line = f.readline()
+                    continue
+                if not self._is_matrix_block_header(line):
+                    raise ValueError(f"Invalid ABACUS CSR matrix block header: {line.strip()}")
+                record_found = True
+                line1 = line.split()
                 num_element = int(line1[3])
                 if num_element != 0:
                     R_cur = np.array(line1[:3]).astype(int)
@@ -620,6 +640,8 @@ class AbacusParser(Parser):
                                                         orbital_types_dict[element[index_site_j]] * 2)
                             matrix_dict[key_str] = mat * factor
                 line = f.readline()
+            if not record_found:
+                raise ValueError("No ABACUS matrix record found")
         return matrix_dict, norbits
     
     @staticmethod

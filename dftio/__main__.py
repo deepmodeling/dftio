@@ -252,6 +252,7 @@ class wapper:
         try:
             self.parser.write(idx=idx, **self.args)
         except Exception:
+            log.exception("Failed to export input: %s", folder)
             return False, folder
         return True, folder
 
@@ -268,6 +269,7 @@ def report_parse_results(parser, results):
         succeeded,
         len(failed),
     )
+    return 1 if failed else 0
 
 def main():
     args = parse_args()
@@ -288,7 +290,8 @@ def main():
                 results = list(tqdm(p.imap(worker, range(len(parser))), total=len(parser), desc="Parsing the DFT files: "))
         else:
             results = [worker(i) for i in tqdm(range(len(parser)), desc="Parsing the DFT files: ")]
-        report_parse_results(parser, results)
+        if report_parse_results(parser, results):
+            raise SystemExit(1)
         
     if args.command == "band":
         bandplot = BandPlot(

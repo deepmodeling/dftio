@@ -19,6 +19,10 @@ example `--output-prefix training` creates `training.0`, `training.1`, and so on
 - **Eigenvalue Data:** Saved as NumPy binary files (`.npy`).
   - `kpoints.npy`: The coordinates of each k-point.
   - `eigenvalues.npy`: A 3D array containing the eigenvalues for each frame, k-point, and band index.
+    For collinear OpenMX output, this is a 4D array with axes
+    `(frame, spin, kpoint, band)`, with up-spin followed by down-spin. Band
+    selection is applied separately to each spin channel. The band plotter
+    displays both channels, with up-spin columns followed by down-spin columns.
 
 - **Matrix Data (Hamiltonian, Overlap, etc.):** Saved in HDF5 format (`.h5`).
   - `hamiltonians.h5`: Contains the real-space Hamiltonian matrices.
@@ -50,4 +54,7 @@ This format (`-f lmdb`) is designed for high-performance applications where quic
 - **Structure:**
   - The database contains key-value pairs. Each value is a [pickled](https://docs.python.org/3/library/pickle.html) Python dictionary that represents a single frame of the calculation.
   - Each dictionary contains all data for that frame: `positions`, `cell`, `atomic_numbers`, `eigenvalues`, `hamiltonian`, etc.
+  - The `eigenvalue` array has axes `(kpoint, band)`, or `(spin, kpoint, band)`
+    for collinear OpenMX output. Spin channels belong to one structure frame;
+    they are not separate LMDB entries.
   - This structure avoids having to manage thousands of individual files and can significantly speed up data loading.

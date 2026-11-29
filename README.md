@@ -102,6 +102,11 @@ options:
   -energy, --energy     Whether to parse the total energy from DFT output (default: False)
 ```
 
+Batch parsing continues after individual input failures and logs the exception
+for each failed input. After processing all inputs, the command reports totals
+and exits with status 1 if any input failed, so automated jobs can detect an
+incomplete export.
+
 ### Optional double-precision reading
 
 All supported backends (ABACUS, VASP, SIESTA, RESCU, Gaussian, PYATB, and OpenMX)
@@ -139,6 +144,22 @@ configured precision.
 ### OpenMX
 
 For a static OpenMX calculation (`MD.Type Nomd`), dftio can read the structure, eigenvalues, Hamiltonian, overlap matrix, and density matrix. The calculation directory should contain an OpenMX `.out` file, the corresponding `.scfout` file, and a `.cif` structure file. dftio uses the CIF to initialize the structure and restores the final geometry from `.scfout` when parsing. Eigenvalues are read from the SCF output, or from the `.Band` file when band-dispersion output is enabled.
+
+Both `Nomd` and `nomd` select static parsing. Binary reading supports SCFOUT
+format version 3 (OpenMX 3.9) in the host byte order; other versions are rejected.
+Geometry and element order follow SCFOUT and the matching OpenMX site labels.
+Structure-only requests do not load matrix arrays. Species labels such as `H1`
+and contracted bases such as `s1>1p2>2` are supported; different bases for the
+same chemical element cannot be represented by the exported element-based basis
+dictionary and are rejected explicitly.
+
+Eigenvalues can be read from Band or Cluster SCF tables, including companion
+`.EV` files, or from `.Band` when `Band.dispersion on` is requested. Collinear
+Hamiltonian and density matrices store the up and down components as diagonal
+spin blocks. Collinear eigenvalues use axes `(frame, spin, kpoint, band)` in DAT,
+and `(spin, kpoint, band)` within each LMDB frame, so both channels are retained.
+Unpolarized and noncollinear spectra retain `(frame, kpoint, band)` axes. The
+band plotter displays both collinear channels as band columns.
 
 For example, to extract the Hamiltonian and overlap matrices:
 

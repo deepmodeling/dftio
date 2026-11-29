@@ -47,7 +47,7 @@ def make_openmx(directory, spinful=False):
         def doubles(values):
             np.array(values, dtype=np.float64).tofile(stream)
 
-        ints([1, 3 if spinful else 0, 1, 0, 0, 0, 0])
+        ints([1, 12 + (3 if spinful else 0), 1, 0, 0, 0, 0])
         doubles([0, 0, 0, 0])  # atv
         ints([0, 0, 0, 0])  # atv_ijk
         ints([1, 0, 1, 0])  # Total_NumOrbs, FNAN, natn, ncn

@@ -186,6 +186,54 @@ def test_abacus_basis_transform_matches_dense_multiplication(abacus_parser, dtyp
     np.testing.assert_array_equal(actual, expected)
 
 
+@pytest.mark.parametrize("step", [0, 1])
+def test_descriptive_csr_selects_one_ionic_record(abacus_parser, tmp_path, step):
+    matrix_path = tmp_path / "matrix.csr"
+    matrix_path.write_text("".join(
+        f" --- Ionic Step {index+1} ---\n# print H matrix in real space H(R)\n"
+        "1 # number of localized basis\n1 # number of Bravais lattice vector R\n"
+        f"# CSR Format\n0 0 0 1\n# CSR values\n{value}\n"
+        "# CSR column indices\n0\n# CSR row pointers\n0 1\n\n"
+        for index, value in enumerate([2.0, 7.0])
+    ))
+    blocks, dimension = abacus_parser.parse_matrix(
+        str(matrix_path), 1, np.array([1]), {1: [0]}, np.array([1]), 1, step=step,
+    )
+    assert dimension == 1
+    np.testing.assert_array_equal(blocks["0_0_0_0_0"], [[2.0 if step == 0 else 7.0]])
+    with pytest.raises(ValueError, match="step 2"):
+        abacus_parser.parse_matrix(str(matrix_path), 1, np.array([1]), {1: [0]},
+                                   np.array([1]), 1, step=2)
+
+
+@pytest.mark.parametrize("contents", ["", "# truncated header\n", "Matrix Dimension of S(R): 1\nMatrix number of S(R): 1\n", "Matrix Dimension of S(R): 1\nMatrix number of S(R): 1\n\n# no blocks\n"])
+def test_missing_csr_record_is_rejected(abacus_parser, tmp_path, contents):
+    matrix_path = tmp_path / "matrix.csr"
+    matrix_path.write_text(contents)
+    with pytest.raises(ValueError, match="matrix record"):
+        abacus_parser.parse_matrix(str(matrix_path), 1, np.array([1]), {1: [0]}, np.array([1]), 1)
+
+
+def test_zero_nnz_csr_record_is_valid(abacus_parser, tmp_path):
+    matrix_path = tmp_path / "matrix.csr"
+    matrix_path.write_text("Matrix Dimension of S(R): 1\nMatrix number of S(R): 1\n0 0 0 0\n")
+    assert abacus_parser.parse_matrix(str(matrix_path), 1, np.array([1]), {1: [0]},
+                                      np.array([1]), 1) == ({}, 1)
+
+
+@pytest.mark.parametrize("get_s", [False, True])
+def test_overlap_accepts_sr_nao_filename(abacus_parser, abacus_gets_parser, tmp_path, get_s):
+    parser = abacus_gets_parser if get_s else abacus_parser
+    source = parser.raw_datas[0]
+    calculation = tmp_path / "renamed"
+    shutil.copytree(source, calculation)
+    output = calculation / "OUT.ABACUS"
+    legacy = output / ("SR.csr" if get_s else "data-SR-sparse_SPIN0.csr")
+    legacy.rename(output / "sr_nao.csr")
+    renamed = AbacusParser(root=[str(calculation)], prefix="")
+    assert renamed.get_blocks(0, hamiltonian=False, overlap=True)[1][0]
+
+
 def test_abacus_gets_structure_and_basis(abacus_gets_parser):
     assert abacus_gets_parser.get_mode(0) == "get_S"
 

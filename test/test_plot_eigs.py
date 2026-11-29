@@ -26,6 +26,11 @@ def test_band_plot_writes_selected_eigenvalues(tmp_path):
     assert np.array_equal(exported[:, 0], [0, 1, 2])
     assert np.allclose(exported, expected)
     assert (tmp_path / "band_structure.png").exists()
+    assert (tmp_path / "band_structure.dat").read_text().splitlines()[0] == "# kpoint_index band_1 band_2"
+    band_plot.plot(bmin=-1)
+    exported = np.loadtxt(tmp_path / "band_structure.dat")
+    np.testing.assert_array_equal(exported[:, 1], eigenvalues[0, :, -1])
+    assert (tmp_path / "band_structure.dat").read_text().splitlines()[0] == "# kpoint_index band_2"
 
 
 def test_single_kpoint_band_export(tmp_path):

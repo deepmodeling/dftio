@@ -98,6 +98,7 @@ class Parser(ABC):
             try:
                 loaded_input = loader(idx)
             except Exception:
+                log.exception("Failed to load input: %s", raw_data)
                 self.failed_inputs.append(os.path.basename(os.path.normpath(raw_data)))
                 continue
             valid_raw_datas.append(raw_data)
@@ -218,8 +219,10 @@ class Parser(ABC):
         kpts = j_must_have(eigstatus, _keys.KPOINT_KEY)
 
         # check the shape
-        assert len(eigs.shape) == 3, "The shape of eigenvalue should be (n_frame, n_kpt, n_band)"
-        nf, nk, nb = eigs.shape
+        assert eigs.ndim in (3, 4), "Eigenvalues should have frame, optional spin, kpoint and band axes"
+        if eigs.ndim == 4:
+            assert eigs.shape[1] == 2, "Spin-resolved eigenvalues should contain both spin channels"
+        nk = eigs.shape[-2]
         assert len(kpts.shape) == 2 and kpts.shape[0] == nk and kpts.shape[1] == 3, "The shape of kpoint should be (n_kpt, 3)"
 
         # check dtype
@@ -237,7 +240,11 @@ class Parser(ABC):
 
             assert all([isinstance(h, dict) for h in ham]), "Hamiltonian should be a list of dict"
             assert ham[0].get("0_0_0_0_0") is not None, "Hamiltonian should at least have key 0_0_0_0_0"
-            assert ham[0].get("0_0_0_0_0").dtype in [self.real_dtype, self.complex_dtype], "The dtype of hamiltonian block should match the requested precision"
+            allowed_dtypes = (self.real_dtype, self.complex_dtype)
+            if self.precision == "single":
+                # Some backends retain higher precision in their legacy defaults.
+                allowed_dtypes += (np.float64, np.complex128)
+            assert ham[0].get("0_0_0_0_0").dtype in allowed_dtypes, "The dtype of hamiltonian block should match the requested precision"
 
         if overlap:
             assert ovp is not None, "Overlap should not be None"

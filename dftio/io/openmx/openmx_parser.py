@@ -3,7 +3,7 @@ import numpy as np
 import re
 import glob
 import warnings
-from dftio.io.parse import Parser, ParserRegister, find_target_line
+from dftio.io.parse import Parser, ParserRegister
 from dftio.data import _keys
 import ase.data
 from collections import Counter
@@ -50,116 +50,118 @@ class OpenmxParser(Parser):
             )
             return read(path)
 
-    def get_mode(self, idx):
-        with open(glob.glob(os.path.join(self.raw_datas[idx], "*.out"))[0], 'r') as f:
-            line = find_target_line(f, "MD.Type")
-            # assert line is not None, 'Cannot find "MD.Type" in input file'
-            # mode_val = line.split()[1]
-            # if mode_val == "Nomd":
-            #     pass
-            # else:
-            #     mode_val = 'md' # Fallback
-            if line is not None:
-                mode_val = line.split()[1]
-                if mode_val == "Nomd":
-                    pass
-                else:
-                    mode_val = 'md'
-            else:
-                mode_val = "Nomd"
-        return mode_val
+    def _output_lines(self, idx):
+        paths = sorted(glob.glob(os.path.join(self.raw_datas[idx], "*.out")))
+        if not paths:
+            raise FileNotFoundError("OpenMX .out file not found")
+        with open(paths[0]) as stream:
+            return stream.readlines()
 
+    @staticmethod
+    def _settings(lines):
+        """Read echoed input keywords without depending on their order."""
+        settings = {}
+        for line in lines:
+            parts = re.split(r"[#!]", line, maxsplit=1)[0].split()
+            if parts:
+                settings[parts[0].lower()] = parts[1:]
+        return settings
+
+    def get_mode(self, idx):
+        values = self._settings(self._output_lines(idx)).get("md.type", ["nomd"])
+        return "Nomd" if values[0].lower() == "nomd" else "md"
 
     def get_structure(self, idx):
-        sys = self.raw_sys[idx]
-        
-        # Use corrected geometry from scfout input restoration if available
-        # _read_scfout_file returns data in Bohr
         data = self._read_scfout_file(idx, read_matrices=False)
-        tv_bohr = data["tv"]
-        Gxyz_bohr = data["Gxyz"]
-        
-        # Convert to Angstrom for dftio output
-        tv_ang = tv_bohr * Bohr2Ang
-        Gxyz_ang = Gxyz_bohr * Bohr2Ang
-        
-        structure = {
-            _keys.ATOMIC_NUMBERS_KEY: np.array([ase.data.atomic_numbers[i] for i in sys.data["atom_names"]], dtype=np.int32)[sys.data["atom_types"]],
-            _keys.PBC_KEY: np.array([True, True, True])
+        return {
+            _keys.ATOMIC_NUMBERS_KEY: np.asarray(data["element_list"], dtype=np.int32),
+            _keys.PBC_KEY: np.array([True, True, True]),
+            _keys.POSITIONS_KEY: (data["Gxyz"] * Bohr2Ang)[None].astype(self.real_dtype),
+            _keys.CELL_KEY: (data["tv"] * Bohr2Ang)[None].astype(self.real_dtype),
         }
-        
-        # Ensure dimensions are (nframes, ...)
-        # Nomd mode -> 1 frame
-        structure[_keys.POSITIONS_KEY] = Gxyz_ang[np.newaxis, :, :].astype(self.real_dtype)
-        structure[_keys.CELL_KEY] = tv_ang[np.newaxis, :, :].astype(self.real_dtype)
 
-        return structure
+    def _eigenvalue_result(self, eigenvalues, kpoints, band_index_min):
+        """Keep frames and spin separate; unpolarized output retains its 3D layout."""
+        values = np.asarray(eigenvalues, dtype=np.float64)  # kpoint, spin, band
+        if values.ndim != 3 or not values.size:
+            raise ValueError("No complete OpenMX eigenvalue table found")
+        values = np.moveaxis(values, 1, 0)[:, :, band_index_min:] * Harte2eV
+        if values.shape[0] > 1:
+            values = values[None]  # frame, spin, kpoint, band
+        return {
+            _keys.ENERGY_EIGENVALUE_KEY: values.astype(self.real_dtype),
+            _keys.KPOINT_KEY: np.asarray(kpoints, dtype=self.real_dtype),
+        }
 
+    @staticmethod
+    def _eigenvalue_rows(lines, nspin):
+        rows = []
+        for line in lines:
+            parts = line.split()
+            if parts and parts[0].isdigit():
+                if int(parts[0]) != len(rows) + 1:
+                    raise ValueError("Nonsequential OpenMX eigenvalue indices")
+                try:
+                    values = [float(value.replace("D", "E")) for value in parts[1:]]
+                except ValueError as error:
+                    raise ValueError("Invalid OpenMX eigenvalue row") from error
+                if len(values) < nspin:
+                    raise ValueError("Incomplete OpenMX spin eigenvalue row")
+                rows.append(values[:nspin])
+            elif rows:
+                break
+        if not rows:
+            raise ValueError("No OpenMX eigenvalue rows found")
+        return np.asarray(rows).T
 
     def get_eigenvalue(self, idx, band_index_min=0):
-        path = self.raw_datas[idx]
-        mode = self.get_mode(idx)
+        if self.get_mode(idx) != "Nomd":
+            raise NotImplementedError("OpenMX trajectory eigenvalues are not supported")
+        lines = self._output_lines(idx)
+        settings = self._settings(lines)
+        solver = settings.get("scf.eigenvaluesolver", [""])[0].lower()
+        dispersion = settings.get("band.dispersion", ["off"])[0].lower()
+        if solver == "band" and dispersion == "on":
+            if "band.nkpath" not in settings or "<band.kpath" not in settings:
+                raise ValueError("OpenMX band dispersion requires Band.Nkpath and Band.kpath")
+            paths = sorted(glob.glob(os.path.join(self.raw_datas[idx], "*.Band")))
+            if not paths:
+                raise FileNotFoundError("OpenMX .Band file not found")
+            return self._read_band_file(paths[0], int(settings["band.nkpath"][0]), band_index_min)
 
-        if mode in ['Nomd']:
-            assert os.path.exists(glob.glob(os.path.join(self.raw_datas[idx], "*.out"))[0]), "openmx.out not found"
-            with open(glob.glob(os.path.join(self.raw_datas[idx], "*.out"))[0]) as f:
-                solver = find_target_line(f, "scf.EigenvalueSolver")
-                dispersion = find_target_line(f, "Band.dispersion")
-                nkpath_line = find_target_line(f, "Band.Nkpath")
-                kpath_block = find_target_line(f, "<Band.kpath")
+        heading = re.compile(r"Eigenvalues \(Hartree\) (of|for) SCF KS-eq\.", re.I)
+        sections = [(i, heading.search(line)) for i, line in enumerate(lines) if heading.search(line)]
+        if not sections:
+            # Cluster calculations can write the spectrum to the companion .EV file.
+            for ev_path in sorted(glob.glob(os.path.join(self.raw_datas[idx], "*.EV"))):
+                with open(ev_path) as stream:
+                    lines = stream.readlines()
+                sections = [(i, heading.search(line)) for i, line in enumerate(lines) if heading.search(line)]
+                if sections:
+                    break
+        if not sections:
+            raise ValueError("Cannot find OpenMX SCF eigenvalue section")
+        section, match = sections[-1]
+        nspin = 2 if settings.get("scf.spinpolarization", ["off"])[0].lower() == "on" else 1
+        if match.group(1).lower() == "for":
+            values = [self._eigenvalue_rows(lines[section+1:], nspin)]
+            return self._eigenvalue_result(values, [[0., 0., 0.]], band_index_min)
 
-            if (solver and "band" in solver.lower() and dispersion and "on" in dispersion.lower() and nkpath_line and kpath_block):
-                nkpath = int(nkpath_line.split()[1])
-                assert os.path.exists(glob.glob(os.path.join(self.raw_datas[idx], "*.Band"))[0]), "openmx.Band not found"
-                return self._read_band_file(glob.glob(os.path.join(self.raw_datas[idx], "*.Band"))[0], nkpath, band_index_min)
-            else:
-                with open(glob.glob(os.path.join(self.raw_datas[idx], "*.out"))[0]) as f:
-                    kpts = []
-                    eigenvalues = []
-                    # Determine spin polarization
-                    line = find_target_line(f, "scf.SpinPolarization")
-                    nspin = 1 if line.split()[1].lower() == "off" else 2
-                    # Find Eigenvalues section
-                    line = find_target_line(f, "Eigenvalues (Hartree) of SCF KS-eq.")
-                    assert line, "Cannot find 'Eigenvalues (Hartree) of SCF KS-eq.' in openmx.out"
-                    while True:
-                        line = f.readline()
-                        if "kloop" in line:
-                            break
-                    while "kloop" in line:
-                        # New k-point
-                        line = f.readline() # k1= ...
-                        assert "k1" in line
-                        parts = line.replace("=", " ").split()
-                        kpts.append([float(parts[1]), float(parts[3]), float(parts[5])])
-                        # Prepare storage for this k-point
-                        eigs_up = []
-                        eigs_down = []
-                        f.readline() # Empty line
-                        while True:
-                            line = f.readline()
-                            if not line or not line.strip():
-                                break
-                            parts = line.split()
-                            vals = [float(x) for x in parts[1:]]
-                            eigs_up.append(vals[0])
-                            eigs_down.append(vals[1])
-                        eigenvalues.append([eigs_up, eigs_down] if len(eigs_down) > 0 else [eigs_up])
-                        line = f.readline()
-                        while line and "kloop" not in line :
-                            break
-            eigs_np = np.moveaxis(np.array(eigenvalues), 1, 0)
-            if nspin == 1 and eigs_np.shape[0] == 2:
-                 eigs_np = eigs_np[0:1]
-            kpts_np = np.array(kpts)
-            eigs_np = eigs_np[:, :, band_index_min:] * Harte2eV
-            return {_keys.ENERGY_EIGENVALUE_KEY: eigs_np.astype(self.real_dtype), _keys.KPOINT_KEY: kpts_np.astype(self.real_dtype)}
-
-        elif mode == "md" or mode == "relax":
-            raise NotImplementedError("output eigenvalues from MD trajectory is not supported by OpenMX.")
-        else:
-            raise NotImplementedError("mode {} is not supported.".format(mode))
-
+        starts = [i for i in range(section+1, len(lines)) if "kloop" in lines[i].lower()]
+        if not starts:
+            raise ValueError("Cannot find kloop before end of OpenMX eigenvalue section")
+        kpoints, values = [], []
+        for start, end in zip(starts, starts[1:] + [len(lines)]):
+            block = lines[start+1:end]
+            coordinates = next((i for i, line in enumerate(block) if "k1" in line), None)
+            if coordinates is None:
+                raise ValueError("Missing OpenMX k-point coordinates")
+            found = re.findall(r"k[123]\s*=\s*([-+0-9.eEdD]+)", block[coordinates])
+            if len(found) != 3:
+                raise ValueError("Incomplete OpenMX k-point coordinates")
+            kpoints.append([float(value.replace("D", "E")) for value in found])
+            values.append(self._eigenvalue_rows(block[coordinates+1:], nspin))
+        return self._eigenvalue_result(values, kpoints, band_index_min)
 
     def _read_band_file(self, band_path, nkpath, band_index_min=0):
         """
@@ -213,11 +215,7 @@ class OpenmxParser(Parser):
                     eigs_down.extend([float(x) for x in parts])
                     eigenvalues.append([eigs_up, eigs_down])
 
-        eigs_np = np.array(eigenvalues)
-        eigs_np = np.moveaxis(eigs_np, 1, 0)
-        eigs_np = eigs_np[:, :, band_index_min:] * Harte2eV
-        kpts_np = np.array(kpts)
-        return {_keys.ENERGY_EIGENVALUE_KEY: eigs_np.astype(self.real_dtype), _keys.KPOINT_KEY: kpts_np.astype(self.real_dtype)}
+        return self._eigenvalue_result(eigenvalues, kpts, band_index_min)
 
 
     def get_basis(self, idx):
@@ -238,133 +236,60 @@ class OpenmxParser(Parser):
         return basis
 
     def get_blocks(self, idx, hamiltonian=True, overlap=False, density_matrix=False):
-        mode = self.get_mode(idx)
-        hamiltonians = {}
-        overlaps = {}
-        density_matrixs = {}
-
-        if mode == 'Nomd':
-            data = self._read_scfout_file(idx, read_matrices=True, one_frame_only=True)
-
-            if hamiltonian:
-                Hk = data["Hk"]
-                iHk = data["iHk"]
-                SpinP_switch = data["SpinP_switch"]
-
-                if SpinP_switch == 3:
-                    # Merge Hk and iHk
-                    for i in range(len(Hk[3])):
-                        for j in range(len(Hk[3][i])):
-                            Hk[3][i][j] += iHk[2][i][j]
-                            iHk[2][i][j] = -Hk[3][i][j]
-                hamiltonians = self._build_general_matrix(data, 'hamiltonian')
-                for i in hamiltonians.keys():
-                    hamiltonians[i] *= Harte2eV
-            if overlap:
-                overlaps = self._build_general_matrix(data, 'overlap')
-            if density_matrix:
-                density_matrixs = self._build_general_matrix(data, 'density_matrix')
-            return [hamiltonians], [overlaps], [density_matrixs]
-
-        elif mode == 'md':
-            sys = self.raw_sys[idx]
-            nframes = sys.get_nframes()
-        else:
-             raise NotImplementedError("mode {} is not supported.".format(mode))
+        if self.get_mode(idx) != "Nomd":
+            raise NotImplementedError("OpenMX trajectory matrices are not supported")
+        data = self._read_scfout_file(idx, read_matrices=True)
+        hamiltonians = self._build_general_matrix(data, "hamiltonian") if hamiltonian else {}
+        for key in hamiltonians:
+            hamiltonians[key] *= Harte2eV
+        overlaps = self._build_general_matrix(data, "overlap") if overlap else {}
+        densities = self._build_general_matrix(data, "density_matrix") if density_matrix else {}
+        return [hamiltonians], [overlaps], [densities]
 
     def _build_general_matrix(self, data, matrix_type):
-        matrices = {}
-        SpinP_switch = data["SpinP_switch"]
-        FNAN = data["FNAN"]
-        natn = data["natn"]
-        ncn = data["ncn"]
-        atv_ijk = data["atv_ijk"]
-        Total_NumOrbs = data["Total_NumOrbs"]
-        nsites = data["atomnum"]
-        orbital_types = data["orbital_types"]
-
-        # Determine input data based on matrix_type
-        if matrix_type == 'hamiltonian':
-            Mat_real = data["Hk"]
-            Mat_imag = data["iHk"]
-        elif matrix_type == 'overlap':
-            Mat_real = [data["OLP"]]
-            Mat_imag = None
-        elif matrix_type == 'density_matrix':
-            Mat_real = data["DM"]
-            Mat_imag = data.get("iDM") # iDM might be None if not read or not applicable
+        spin = data["SpinP_switch"]
+        if spin not in (0, 1, 3):
+            raise ValueError(f"Unsupported OpenMX spin flag: {spin}")
+        if matrix_type == "hamiltonian":
+            real, imag = data["Hk"], data["iHk"]
+        elif matrix_type == "density_matrix":
+            real, imag = data["DM"], data["iDM"]
+        elif matrix_type == "overlap":
+            real, imag = [data["OLP"]], None
         else:
-            raise ValueError(f"Unknown matrix_type: {matrix_type}")
+            raise ValueError(f"Unknown matrix type: {matrix_type}")
 
-        # For overlap Matrix
-        if matrix_type == 'overlap':
-             for site_i in range(nsites):
-                for index_nn_i in range(FNAN[site_i]):
-                    site_j = natn[site_i][index_nn_i]
-                    R = atv_ijk[ncn[site_i][index_nn_i]]
-                    key = f"{site_i}_{site_j}_{R[0]}_{R[1]}_{R[2]}"
-
-                    # OLP is [atom][neighbor]
-                    # Mat_real is [[atom][neighbor]] (wrapped)
-                    block = Mat_real[0][site_i][index_nn_i]
-                    block = self.transform(block, orbital_types[site_i], orbital_types[site_j])
-                    matrices[key] = block.astype(self.real_dtype)
-             return matrices
-
-        # For Hamiltonian and Density Matrix
-        if SpinP_switch == 0:
-            for site_i in range(nsites):
-                for index_nn_i in range(FNAN[site_i]):
-                    site_j = natn[site_i][index_nn_i]
-                    R = atv_ijk[ncn[site_i][index_nn_i]]
-                    key = f"{site_i}_{site_j}_{R[0]}_{R[1]}_{R[2]}"
-
-
-                    block = Mat_real[0][site_i][index_nn_i]
-                    block = self.transform(block, orbital_types[site_i], orbital_types[site_j])
-                    matrices[key] = block.astype(self.real_dtype)
-
-        elif SpinP_switch == 3:
-            for site_i in range(nsites):
-                for index_nn_i in range(FNAN[site_i]):
-                    site_j = natn[site_i][index_nn_i]
-                    R = atv_ijk[ncn[site_i][index_nn_i]]
-                    key = f"{site_i}_{site_j}_{R[0]}_{R[1]}_{R[2]}"
-                    key_inv = f"{site_j}_{site_i}_{-R[0]}_{-R[1]}_{-R[2]}"
-
-                    len_i_wo_spin = Total_NumOrbs[site_i]
-                    len_j_wo_spin = Total_NumOrbs[site_j]
-
+        matrices, orbital_pairs = {}, {}
+        orbitals = data["orbital_types"]
+        for i in range(data["atomnum"]):
+            for neighbor in range(data["FNAN"][i]):
+                j = int(data["natn"][i][neighbor])
+                translation = data["atv_ijk"][data["ncn"][i][neighbor]]
+                key = f"{i}_{j}_{translation[0]}_{translation[1]}_{translation[2]}"
+                if matrix_type == "overlap" or spin == 0:
+                    matrices[key] = self.transform(real[0][i][neighbor], orbitals[i], orbitals[j]).astype(self.real_dtype)
+                elif spin == 1:
+                    block = block_diag(real[0][i][neighbor], real[1][i][neighbor])
+                    matrices[key] = self.transform(block, orbitals[i]*2, orbitals[j]*2).astype(self.real_dtype)
+                else:
+                    inverse = f"{j}_{i}_{-translation[0]}_{-translation[1]}_{-translation[2]}"
+                    ni, nj = int(data["Total_NumOrbs"][i]), int(data["Total_NumOrbs"][j])
                     if key not in matrices:
-                        matrices[key] = np.zeros((len_i_wo_spin * 2, len_j_wo_spin * 2), dtype=np.complex128)
-                    if key_inv not in matrices:
-                        matrices[key_inv] = np.zeros((len_j_wo_spin * 2, len_i_wo_spin * 2), dtype=np.complex128)
-
-                    for spini in range(2):
-                        for spinj in range(spini, 2):
-                            if spini == 0:
-                                if spinj == 0:
-                                    real, imag = Mat_real[0][site_i][index_nn_i], Mat_imag[0][site_i][index_nn_i]
-                                else:
-                                    # Note: For H, we did preprocessing: Hk[3] += iHk[2] -> Hk[3] holds the full imaginary part.
-                                    # For DM, we use DM[2] and DM[3] directly.
-                                    real, imag = Mat_real[2][site_i][index_nn_i], Mat_real[3][site_i][index_nn_i]
-                            else:
-                                real, imag = Mat_real[1][site_i][index_nn_i], Mat_imag[1][site_i][index_nn_i]
-
-                            block = real.T + 1j * imag.T
-
-                            matrices[key][spini * len_i_wo_spin : (spini + 1) * len_i_wo_spin,
-                                            spinj * len_j_wo_spin : (spinj + 1) * len_j_wo_spin] = block
-
-                            if spini == 0 and spinj == 1:
-                                matrices[key_inv][1 * len_j_wo_spin : (1 + 1) * len_j_wo_spin,
-                                                    0 * len_i_wo_spin : (0 + 1) * len_i_wo_spin] = block.conj().T
-
-                    # Apply transform to the full spinful matrix
-                    matrices[key] = self.transform(matrices[key], orbital_types[site_i] * 2, orbital_types[site_j] * 2)
-                    matrices[key_inv] = self.transform(matrices[key_inv], orbital_types[site_j] * 2, orbital_types[site_i] * 2)
-
+                        matrices[key] = np.zeros((2*ni, 2*nj), dtype=np.complex128)
+                    if inverse not in matrices:
+                        matrices[inverse] = np.zeros((2*nj, 2*ni), dtype=np.complex128)
+                    orbital_pairs[key], orbital_pairs[inverse] = (i, j), (j, i)
+                    matrices[key][:ni, :nj] = real[0][i][neighbor] + 1j*imag[0][i][neighbor]
+                    matrices[key][ni:, nj:] = real[1][i][neighbor] + 1j*imag[1][i][neighbor]
+                    mixing_imag = real[3][i][neighbor]
+                    if matrix_type == "hamiltonian":
+                        mixing_imag = mixing_imag + imag[2][i][neighbor]
+                    mixing = real[2][i][neighbor] + 1j*mixing_imag
+                    matrices[key][:ni, nj:] = mixing
+                    matrices[inverse][nj:, :ni] = mixing.conj().T
+        # Raw reciprocal blocks must all be assembled before changing the basis.
+        for key, (i, j) in orbital_pairs.items():
+            matrices[key] = self.transform(matrices[key], orbitals[i]*2, orbitals[j]*2)
         return matrices
 
     def transform(self, mat, l_lefts, l_rights):
@@ -379,147 +304,137 @@ class OpenmxParser(Parser):
 
 
     @staticmethod
-    def _multiread(f, dtype, count):
-        return np.fromfile(f, dtype=dtype, count=count)
+    def _multiread(stream, dtype, count):
+        values = np.fromfile(stream, dtype=dtype, count=int(count))
+        if values.size != count:
+            raise ValueError("Truncated OpenMX SCFOUT file")
+        return values
+
+    @classmethod
+    def _read_mixed_matrix(cls, stream, dtype, dims):
+        return [cls._multiread(stream, dtype, count) for count in dims]
+
+    @classmethod
+    def _read_matrix_in_mixed_matrix(cls, stream, dtype, spins, atomnum, FNAN, natn, Total_NumOrbs):
+        return [[[cls._multiread(stream, dtype, int(Total_NumOrbs[i])*int(Total_NumOrbs[j])).reshape(
+                    int(Total_NumOrbs[i]), int(Total_NumOrbs[j]))
+                  for j in natn[i]] for i in range(atomnum)] for _ in range(spins)]
+
+    @classmethod
+    def _read_3d_vecs(cls, stream, dtype, num):
+        return cls._multiread(stream, dtype, 4*num).reshape(num, 4)[:, 1:4]
 
     @staticmethod
-    def _read_mixed_matrix(f, dtype, dims):
-        ret = []
-        for i in dims:
-            t = np.fromfile(f, dtype=dtype, count=i)
-            ret.append(t)
-        return ret
+    def _orbital_shells(specification):
+        shells = specification.lower()
+        matches = list(re.finditer(r"([spdfgh])(\d+)(?:>(\d+))?", shells))
+        if not matches or "".join(match.group(0) for match in matches) != shells:
+            raise ValueError(f"Invalid OpenMX orbital specification: {specification}")
+        types = []
+        for match in matches:
+            primitive = int(match.group(2))
+            contracted = int(match.group(3) or primitive)
+            if not 0 < contracted <= primitive:
+                raise ValueError(f"Invalid OpenMX contraction: {match.group(0)}")
+            types.extend(["spdfgh".index(match.group(1))]*contracted)
+        return types
 
-    @staticmethod
-    def _read_matrix_in_mixed_matrix(f, dtype, spins, atomnum, FNAN, natn, Total_NumOrbs):
-        ret = []
-        for spin in range(spins):
-            t_spin = []
-            for ai in range(atomnum):
-                t_ai = []
-                for aj_inner in range(FNAN[ai]):
-                    rows = Total_NumOrbs[natn[ai][aj_inner]]
-                    cols = Total_NumOrbs[ai]
-                    t = np.fromfile(f, dtype=dtype, count=rows*cols).reshape((cols, rows))
-                    t_ai.append(t)
-                t_spin.append(t_ai)
-            ret.append(t_spin)
-        return ret
-
-    @staticmethod
-    def _read_3d_vecs(f, dtype, num):
-        data = np.fromfile(f, dtype=dtype, count=4 * num)
-        data = data.reshape((num, 4))
-        return data[:, 1:4]
-
+    def _read_species(self, idx, sizes):
+        lines = self._output_lines(idx)
+        definition = next((i for i, line in enumerate(lines)
+                           if line.strip().lower() == "<definition.of.atomic.species"), None)
+        if definition is None:
+            raise ValueError("Missing OpenMX species definitions")
+        species = {}
+        for line in lines[definition+1:]:
+            parts = re.split(r"[#!]", line, maxsplit=1)[0].split()
+            if not parts:
+                continue
+            if parts[0].lower().startswith("definition.of.atomic.species>"):
+                break
+            if len(parts) < 3 or "-" not in parts[1]:
+                break  # legacy echoed blocks may omit their closing marker
+            basis_name, shells = parts[1].split("-", 1)
+            element_match = re.match(r"([A-Z][a-z]?)", basis_name)
+            element = element_match.group(1) if element_match else ""
+            if element not in ase.data.atomic_numbers:
+                raise ValueError(f"Cannot resolve OpenMX species {parts[0]} to an element")
+            species[parts[0]] = (ase.data.atomic_numbers[element], self._orbital_shells(shells))
+        coordinate_start = next((i for i, line in enumerate(lines)
+                                 if "Fractional coordinates of the final structure" in line), None)
+        if coordinate_start is None:
+            raise ValueError("Missing OpenMX final structure labels")
+        elements, orbitals, bases = [], [], {}
+        for line in lines[coordinate_start+1:]:
+            parts = line.split()
+            if not parts or not parts[0].isdigit():
+                if elements:
+                    break
+                continue
+            if len(parts) < 2 or parts[1] not in species:
+                raise ValueError("Unknown OpenMX site species")
+            element, types = species[parts[1]]
+            if element in bases and bases[element] != types:
+                raise ValueError("OpenMX species with different bases for the same element are not supported")
+            bases[element] = types
+            elements.append(element)
+            orbitals.append(types)
+            if len(elements) == len(sizes):
+                break
+        if len(elements) != len(sizes):
+            raise ValueError("OpenMX final structure atom count does not match SCFOUT")
+        if any(sum(2*l+1 for l in types) != size for types, size in zip(orbitals, sizes)):
+            raise ValueError("OpenMX orbital counts do not match SCFOUT")
+        return elements, orbitals
 
     def _read_scfout_file(self, idx, read_matrices=False, one_frame_only=False):
-        if self._cache_idx == idx:
+        if self._cache_idx == idx and (not read_matrices or self._cache_data["Hk"] is not None):
             return self._cache_data
+        paths = sorted(glob.glob(os.path.join(self.raw_datas[idx], "*.scfout")))
+        if not paths:
+            raise FileNotFoundError("OpenMX .scfout file not found")
+        with open(paths[0], "rb") as stream:
+            atomnum, encoded_spin, _, _, _, cell_count = self._multiread(stream, np.int32, 6)
+            version, spin = divmod(int(encoded_spin), 4)
+            if version != 3:
+                raise ValueError(f"Unsupported OpenMX SCFOUT version {version}; only version 3 (OpenMX 3.9) is supported")
+            if spin not in (0, 1, 3) or atomnum <= 0 or cell_count < 0:
+                raise ValueError("Invalid OpenMX SCFOUT header")
+            order_max = int(self._multiread(stream, np.int32, 1)[0])
+            self._read_3d_vecs(stream, np.float64, cell_count+1)
+            translations = self._read_3d_vecs(stream, np.int32, cell_count+1)
+            sizes = self._multiread(stream, np.int32, atomnum)
+            neighbors = self._multiread(stream, np.int32, atomnum)+1
+            if np.any(sizes <= 0) or np.any(neighbors <= 0) or order_max < 0:
+                raise ValueError("Invalid OpenMX SCFOUT dimensions")
+            sites = [values-1 for values in self._read_mixed_matrix(stream, np.int32, neighbors)]
+            cells = self._read_mixed_matrix(stream, np.int32, neighbors)
+            if any(np.any((values < 0) | (values >= atomnum)) for values in sites):
+                raise ValueError("Invalid OpenMX neighbor indices")
+            if any(np.any((values < 0) | (values > cell_count)) for values in cells):
+                raise ValueError("Invalid OpenMX translation indices")
+            lattice = self._read_3d_vecs(stream, np.float64, 3)
+            self._read_3d_vecs(stream, np.float64, 3)
+            positions = self._read_3d_vecs(stream, np.float64, atomnum)
+            data = dict(atomnum=atomnum, SpinP_switch=spin, atv_ijk=translations,
+                        Total_NumOrbs=sizes, FNAN=neighbors, natn=sites, ncn=cells,
+                        tv=lattice, Gxyz=positions, Hk=None, iHk=None, OLP=None, DM=None, iDM=None)
+            if read_matrices:
+                def read_components(count):
+                    return self._read_matrix_in_mixed_matrix(stream, np.float64, count,
+                                                            atomnum, neighbors, sites, sizes)
 
-        with open(glob.glob(os.path.join(self.raw_datas[idx], "*.scfout"))[0])  as f:
-            header = self._multiread(f, np.int32, 7)
-            atomnum, SpinP_switch, Catomnum, Latomnum, Ratomnum, TCpyCell, order_max = header
-            SpinP_switch &= 0x03
-
-            atv = self._read_3d_vecs(f, np.float64, TCpyCell + 1) # atv
-            atv_ijk = self._read_3d_vecs(f, np.int32, TCpyCell + 1)
-
-            Total_NumOrbs = self._multiread(f, np.int32, atomnum)
-            FNAN = self._multiread(f, np.int32, atomnum)
-            FNAN += 1
-
-            natn = self._read_mixed_matrix(f, np.int32, FNAN)
-            natn = [x - 1 for x in natn]
-            ncn = self._read_mixed_matrix(f, np.int32, FNAN)
-
-            # Initialize lists for frame-dependent data
-            tv = self._read_3d_vecs(f, np.float64, 3)
-            rtv = self._read_3d_vecs(f, np.float64, 3) # rtv
-            Gxyz = self._read_3d_vecs(f, np.float64, atomnum) # Gxyz
-
-            Hk, iHk, OLP, DM, iDM = None, None, None, None, None
-
-            # Always read matrices to advance file pointer correctly
-            Hk = self._read_matrix_in_mixed_matrix(f, np.float64, SpinP_switch + 1, atomnum, FNAN, natn, Total_NumOrbs)
-
-            if SpinP_switch == 3:
-                iHk = self._read_matrix_in_mixed_matrix(f, np.float64, 3, atomnum, FNAN, natn, Total_NumOrbs) if SpinP_switch == 3 else None
-
-
-            OLP = self._read_matrix_in_mixed_matrix(f, np.float64, 1, atomnum, FNAN, natn, Total_NumOrbs)[0]
-
-            for dir_ in range(3):
-                for order in range(order_max):
-                    self._read_matrix_in_mixed_matrix(f, np.float64, 1, atomnum, FNAN, natn, Total_NumOrbs) # OLP_r components
-
-            self._read_matrix_in_mixed_matrix(f, np.float64, 3, atomnum, FNAN, natn, Total_NumOrbs) # OLP_p
-            DM = self._read_matrix_in_mixed_matrix(f, np.float64, SpinP_switch + 1, atomnum, FNAN, natn, Total_NumOrbs)
-            iDM = self._read_matrix_in_mixed_matrix(f, np.float64, 2, atomnum, FNAN, natn, Total_NumOrbs)
-
-
-
-        with open(glob.glob(os.path.join(self.raw_datas[idx], "*.out"))[0]) as f:
-            #basis
-            line = find_target_line(f, "Species.Number")
-            num_species= int(line.split()[-1])
-            line = find_target_line(f, "Definition.of.Atomic.Species")
-            assert line is not None, 'Cannot find "ATOM TYPE" in openmx.out file'
-            orbital_types_element = {}
-            for i in range(num_species):
-                line = f.readline().strip()
-                parts = line.split()
-                atom_label = parts[0]
-                assert atom_label in ase.data.atomic_numbers, "Atom label should be in periodic table"
-                orbital_types_str = parts[1].split("-")[1]
-                orbs = re.findall(r'[A-Za-z]', orbital_types_str)
-                nums = [int(x) for x in re.findall(r'\d+', orbital_types_str)]
-                orb2l = {"s": 0, "p": 1, "d": 2, "f": 3, "g":4, "h":5}
-                types = []
-                for orb, num in zip(orbs, nums):
-                    for _ in range(num):
-                        types.append(orb2l[orb])
-                orbital_types_element[atom_label] = types
-
-
-            find_target_line(f, "Fractional coordinates of the final structure")
-            f.readline()
-            f.readline()
-            f.readline()
-
-            orbital_types = []
-            element_list = []
-            # atom_frac_pos = np.zeros((atomnum, 3)) # Not needed
-
-            for i in range(atomnum):
-                line = f.readline()
-                parts = line.split()
-                element_str = parts[1]
-                orbital_types.append(orbital_types_element[element_str])
-                element_list.append(ase.data.atomic_numbers[element_str])
-                # atom_frac_pos[i, :] = [float(parts[2]), float(parts[3]), float(parts[4])]
-
-            # atom_pos = np.dot(atom_frac_pos, tv) # Not needed
-
-        data = {
-            "atomnum": atomnum,
-            "SpinP_switch": SpinP_switch,
-            "atv_ijk": atv_ijk,
-            "Total_NumOrbs": Total_NumOrbs,
-            "FNAN": FNAN,
-            "natn": natn,
-            "ncn": ncn,
-            "tv": tv, # List of frames
-            "rtv": rtv,
-            "Gxyz": Gxyz,
-            "Hk": Hk, # List of frames
-            "iHk": iHk, # List of frames
-            "OLP": OLP, # List of frames
-            "DM": DM, # List of frames
-            "iDM": iDM, # List of frames
-            "orbital_types": orbital_types,
-            "element_list": element_list,
-        }
-        self._cache_idx = idx
-        self._cache_data = data
+                data["Hk"] = read_components(spin+1)
+                data["iHk"] = read_components(3) if spin == 3 else None
+                data["OLP"] = read_components(1)[0]
+                # Skip unused position/momentum overlaps without allocating their arrays.
+                entries = sum(int(sizes[i])*sum(int(sizes[j]) for j in sites[i]) for i in range(atomnum))
+                target = stream.tell() + 8*entries*(3*order_max+3)
+                if target > os.fstat(stream.fileno()).st_size:
+                    raise ValueError("Truncated OpenMX SCFOUT overlap components")
+                stream.seek(target)
+                data["DM"] = read_components(spin+1)
+                data["iDM"] = read_components(2)
+        data["element_list"], data["orbital_types"] = self._read_species(idx, sizes)
+        self._cache_idx, self._cache_data = idx, data
         return data
